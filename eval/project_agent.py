@@ -8,6 +8,10 @@ Environment variables:
     PROJECT_ROOT     path to the ec518-project repo (so `policy` can be imported)
     PROJECT_WEATHER  optional, e.g. HardRainNoon -> overrides the route weather
     PROJECT_LOG      optional, json file that receives per-route timing stats
+    PROJECT_CHASE_CAM  optional, 1 -> the simulator window follows the car from behind (for screen
+                     recording a demo with Win+Alt+R)
+    PROJECT_RECORD_DIR optional, folder -> save the camera input with an overlay every 2nd step
+                     (turn into a video with eval/make_video.py)
     PROJECT_POLICY_SERVER  optional, e.g. 127.0.0.1:5555 -> run the policy in eval/policy_server.py
                      (needed for the VFM variants; see eval/run_grid.py)
 """
@@ -38,6 +42,8 @@ POSTPROC = os.environ.get("PROJECT_POSTPROC", "1") != "0"
 STUCK_STEPS = int(os.environ.get("PROJECT_STUCK_STEPS", "100"))  # 5 s at 20 Hz
 CREEP_STEPS, CREEP_THROTTLE = 20, 0.5
 DEBUG = os.environ.get("PROJECT_DEBUG", "0") == "1"
+CHASE_CAM = os.environ.get("PROJECT_CHASE_CAM", "0") == "1"
+RECORD_DIR = os.environ.get("PROJECT_RECORD_DIR")
 
 
 def get_entry_point():
@@ -127,12 +133,44 @@ class ProjectAgent(autonomous_agent.AutonomousAgent):
             print(f"step {self.step} speed {speed:.2f} cmd {obs['command']} "
                   f"steer {steer:+.3f} throttle {throttle:.2f} brake {brake:.2f}", flush=True)
 
+        if CHASE_CAM:
+            self._chase()
+        if RECORD_DIR and self.step % 2 == 0:
+            self._record(obs, steer, throttle, brake)
+
         control = carla.VehicleControl()
         control.steer = float(np.clip(steer, -1.0, 1.0))
         control.throttle = float(np.clip(throttle, 0.0, 1.0))
         control.brake = float(np.clip(brake, 0.0, 1.0))
         self._step_ms.append((time.perf_counter() - t0) * 1000.0)
         return control
+
+    def _chase(self):
+        hero = CarlaDataProvider.get_hero_actor()
+        if hero is None:
+            return
+        tf = hero.get_transform()
+        fwd = tf.get_forward_vector()
+        loc = tf.location + carla.Location(x=-7.0 * fwd.x, y=-7.0 * fwd.y, z=3.5)
+        rot = carla.Rotation(pitch=-15.0, yaw=tf.rotation.yaw)
+        CarlaDataProvider.get_world().get_spectator().set_transform(carla.Transform(loc, rot))
+
+    def _record(self, obs, steer, throttle, brake):
+        from PIL import Image, ImageDraw
+        if not hasattr(self, "_rec_dir"):
+            name = "%s_%s_%s" % (os.environ.get("PROJECT_CONDITION", "run"),
+                                 getattr(self.policy, "variant", "policy"), time.strftime("%H%M%S"))
+            self._rec_dir = os.path.join(RECORD_DIR, name)
+            os.makedirs(self._rec_dir, exist_ok=True)
+        img = Image.fromarray(obs["rgb"]).resize((640, 480))
+        d = ImageDraw.Draw(img)
+        cmd = {1: "LEFT", 2: "RIGHT", 3: "STRAIGHT"}.get(obs["command"], "FOLLOW")
+        text = "%s  |  %s  |  %.1f m/s  |  cmd %s  |  steer %+.2f  thr %.2f  brk %.0f" % (
+            getattr(self.policy, "variant", ""), os.environ.get("PROJECT_CONDITION", ""),
+            obs["speed"], cmd, steer, throttle, brake)
+        d.rectangle([0, 0, 640, 22], fill=(0, 0, 0))
+        d.text((6, 5), text, fill=(255, 255, 255))
+        img.save(os.path.join(self._rec_dir, "%06d.jpg" % self.step), quality=85)
 
     def destroy(self):
         log = os.environ.get("PROJECT_LOG")

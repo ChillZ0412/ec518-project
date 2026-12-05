@@ -10,6 +10,7 @@ route) and results/grid/agent_log.jsonl. Safe to stop and rerun: finished runs a
 and unfinished ones resume. Summarize with:  python eval/summarize.py results/grid
 """
 import argparse
+import glob
 import json
 import os
 import subprocess
@@ -66,17 +67,31 @@ def main():
     p.add_argument("--server", default="127.0.0.1:5555", help="policy server address")
     p.add_argument("--n-routes", type=int, default=4, help="routes per condition file")
     p.add_argument("--tag", default="", help="suffix for result files, e.g. _test")
+    p.add_argument("--record", help="folder to save overlay frames for a demo video (slow, use for 1-2 runs)")
+    p.add_argument("--chase", action="store_true", help="simulator window follows the car (for screen recording)")
+    p.add_argument("--carla-root", default=os.environ.get("CARLA_ROOT", r"D:\WindowsNoEditor"))
     a = p.parse_args()
+    if sys.version_info[:2] != (3, 7):
+        sys.exit("run this in the 'carla' env (Python 3.7): conda activate carla")
 
     patch_traffic(a.bench)
     lb = os.path.join(a.bench, "leaderboard")
     env = dict(os.environ)
-    extra = [lb, os.path.join(lb, "leaderboard"), os.path.join(a.bench, "scenario_runner"), ROOT]
+    api = os.path.join(a.carla_root, "PythonAPI")
+    eggs = glob.glob(os.path.join(api, "carla", "dist", "carla-*py3.7*.egg"))
+    if not eggs:
+        sys.exit("no CARLA py3.7 egg under %s; pass --carla-root" % api)
+    extra = [lb, os.path.join(lb, "leaderboard"), os.path.join(a.bench, "scenario_runner"), ROOT,
+             eggs[0], os.path.join(api, "carla"), api]
     env["PYTHONPATH"] = os.pathsep.join(extra + [env.get("PYTHONPATH", "")])
     env["PROJECT_ROOT"] = ROOT
     env["PROJECT_POLICY_SERVER"] = a.server
     env["PROJECT_LOG"] = os.path.join(a.out, "agent_log.jsonl")
     env.pop("PROJECT_WEATHER", None)  # weather comes from the route file
+    if a.record:
+        env["PROJECT_RECORD_DIR"] = os.path.abspath(a.record)
+    if a.chase:
+        env["PROJECT_CHASE_CAM"] = "1"
 
     # condition-major order: every variant gets the in-distribution runs first
     jobs = [(c, v) for c in a.conditions for v in a.variants]
