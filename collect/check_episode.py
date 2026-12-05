@@ -20,7 +20,8 @@ def main(ep_dir):
     df = pd.read_csv(os.path.join(ep_dir, "measurements.csv"))
     n = len(df)
     print("meta:", json.dumps(meta, indent=1))
-    assert list(df.columns) == EXPECTED_COLS, f"columns differ: {list(df.columns)}"
+    cols = [c for c in df.columns if c != "noise"]  # "noise" only in noise-injected episodes
+    assert cols == EXPECTED_COLS, f"columns differ: {list(df.columns)}"
     for d, ext in [("rgb", ".png"), ("seg", ".png"), ("depth", ".npy")]:
         k = len([f for f in os.listdir(os.path.join(ep_dir, d)) if f.endswith(ext)])
         assert k == n, f"{d}: {k} files but {n} rows"
@@ -39,6 +40,8 @@ def main(ep_dir):
     print("command counts:", df.command.value_counts().sort_index().to_dict())
     print(f"steer range [{df.steer.min():.2f}, {df.steer.max():.2f}]  "
           f"brake>0: {(df.brake > 0).mean():.0%} of frames  collision frames: {int(df.collision.sum())}")
+    if "noise" in df.columns:
+        print(f"noise on in {(df.noise != 0).mean():.0%} of frames, max |offset| {df.noise.abs().max():.2f}")
 
     # preview: rgb | seg (random colors) | depth (clipped to 50 m)
     palette = np.random.RandomState(0).randint(0, 255, (256, 3)).astype(np.uint8)

@@ -13,7 +13,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from policy.data import EpisodeDataset
 from policy.model import PolicyNetwork, VARIANTS, canonical_commands
@@ -81,12 +81,17 @@ def save_plots(history, per_command, directory):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", choices=VARIANTS, required=True)
-    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--data-root", type=Path, nargs="+", required=True)
     parser.add_argument("--feature-root", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, default=Path("runs"))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--val-seed", type=int, default=7)
+    parser.add_argument("--val-seed", type=int, nargs="+", default=[7],
+                        help="episode seeds used for validation (one or more)")
+    parser.add_argument("--stop-keep", type=float, default=1.0,
+                        help="fraction of stopped+braking training frames to keep, e.g. 0.2")
+    parser.add_argument("--balance-commands", action="store_true",
+                        help="sample training frames with weight 1/sqrt(command frequency)")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=4)
@@ -103,9 +108,17 @@ def main():
         torch.cuda.manual_seed_all(args.seed)
     directory = args.output_root / f"{args.variant}_seed{args.seed}"
     directory.mkdir(parents=True, exist_ok=False)
-    train = EpisodeDataset(args.data_root, args.feature_root, args.variant, "train", args.val_seed)
+    train = EpisodeDataset(args.data_root, args.feature_root, args.variant, "train", args.val_seed,
+                           stop_keep=args.stop_keep)
     val = EpisodeDataset(args.data_root, args.feature_root, args.variant, "val", args.val_seed)
-    config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+
+    def plain(value):
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, list):
+            return [plain(v) for v in value]
+        return value
+    config = {key: plain(value) for key, value in vars(args).items()}
     versions = {entry["version"] for entry in train.episodes + val.episodes}
     if args.variant == "gt_explicit" and len(versions) != 1:
         raise ValueError("GT policy checkpoint requires one CARLA version")
@@ -117,7 +130,19 @@ def main():
     print(f"GPU: {torch.cuda.get_device_name(device) if device.type == 'cuda' else device}", flush=True)
     print(f"Samples: train={len(train)}, val={len(val)}", flush=True)
     options = dict(batch_size=args.batch_size, num_workers=args.workers, pin_memory=device.type == "cuda")
-    train_loader = DataLoader(train, shuffle=True, **options)
+    if args.balance_commands:
+        commands = train.commands()
+        counts = np.bincount(commands, minlength=7).astype(np.float64)
+        weights = 1.0 / np.sqrt(counts[commands])
+        sampler = WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double), len(train),
+                                        replacement=True,
+                                        generator=torch.Generator().manual_seed(args.seed))
+        share = {int(c): round(float(weights[commands == c].sum() / weights.sum()), 3)
+                 for c in np.unique(commands)}
+        print(f"Command share after balancing: {share}", flush=True)
+        train_loader = DataLoader(train, sampler=sampler, **options)
+    else:
+        train_loader = DataLoader(train, shuffle=True, **options)
     val_loader = DataLoader(val, shuffle=False, **options)
     model = PolicyNetwork(args.variant, pretrained=not args.no_pretrained).to(device)
     encoder_parameters = list(model.encoders.parameters()) + list(model.projection.parameters())

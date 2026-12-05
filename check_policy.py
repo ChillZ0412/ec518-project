@@ -14,7 +14,7 @@ from policy.policy_interface import load_policy
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--data-root", type=Path, nargs="+", required=True)
     parser.add_argument("--feature-root", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--frames", type=int, default=20)
@@ -22,7 +22,10 @@ def main():
     if args.frames < 1:
         parser.error("frames must be positive")
     policy = load_policy(args.checkpoint, args.device)
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    try:
+        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    except Exception:
+        checkpoint = torch.load(args.checkpoint, map_location="cpu")
     dataset = EpisodeDataset(args.data_root, args.feature_root, checkpoint["variant"], "val",
                              checkpoint["config"].get("val_seed", 7))
     indices = np.linspace(0, len(dataset) - 1, min(args.frames, len(dataset)), dtype=int)

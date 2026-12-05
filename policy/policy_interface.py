@@ -46,10 +46,20 @@ class DummyPolicy(Policy):
 
 
 def load_policy(path, device="cuda"):
-    """Load dummy, HW1 or a variant-aware learned checkpoint."""
+    """Load dummy, HW1 or a variant-aware learned checkpoint.
+
+    If the environment variable PROJECT_POLICY_SERVER is set (e.g. 127.0.0.1:5555), learned
+    checkpoints run in eval/policy_server.py instead of this process (needed for the VFM
+    variants, which do not run on the Python 3.7 CARLA env).
+    """
+    import os
     path = str(path)
     if path == "dummy":
         return DummyPolicy.load()
+    server = os.environ.get("PROJECT_POLICY_SERVER")
+    if server and not path.startswith("hw1:"):
+        from policy.remote import RemotePolicy
+        return RemotePolicy.load(path, server)
     if path.startswith("hw1:"):  # RGB baseline from HW1, e.g. "hw1:D:\\518\\hw1\\model.pth"
         from policy.hw1_policy import HW1Policy
         return HW1Policy.load(path[4:], device)

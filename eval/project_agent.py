@@ -8,6 +8,8 @@ Environment variables:
     PROJECT_ROOT     path to the ec518-project repo (so `policy` can be imported)
     PROJECT_WEATHER  optional, e.g. HardRainNoon -> overrides the route weather
     PROJECT_LOG      optional, json file that receives per-route timing stats
+    PROJECT_POLICY_SERVER  optional, e.g. 127.0.0.1:5555 -> run the policy in eval/policy_server.py
+                     (needed for the VFM variants; see eval/run_grid.py)
 """
 import json
 import os
@@ -135,7 +137,9 @@ class ProjectAgent(autonomous_agent.AutonomousAgent):
     def destroy(self):
         log = os.environ.get("PROJECT_LOG")
         if log and self._act_ms:
-            stats = {"steps": len(self._act_ms),
+            stats = {"condition": os.environ.get("PROJECT_CONDITION"),
+                     "variant": getattr(self.policy, "variant", None),
+                     "steps": len(self._act_ms),
                      "policy_ms_mean": float(np.mean(self._act_ms)),
                      "policy_ms_p95": float(np.percentile(self._act_ms, 95)),
                      "agent_ms_mean": float(np.mean(self._step_ms)),
@@ -143,6 +147,11 @@ class ProjectAgent(autonomous_agent.AutonomousAgent):
                      "creep_events": self._n_creep,
                      "raw_brake_mean_when_stopped": (float(np.mean(self._raw_brake_stopped))
                                                      if self._raw_brake_stopped else None)}
+            server_ms = getattr(self.policy, "server_ms", None)
+            if server_ms:
+                stats["server_policy_ms_mean"] = float(np.mean(server_ms))
             os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
             with open(log, "a") as f:
                 f.write(json.dumps(stats) + "\n")
+        if hasattr(self.policy, "close"):
+            self.policy.close()

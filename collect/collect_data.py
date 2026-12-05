@@ -10,6 +10,7 @@ route_done and update_agent for the version differences.
 
 Usage (start CarlaUE4.exe first, in the conda env "carla"):
     python collect_data.py --town Town01 --weather ClearNoon --frames 1200 --seed 0
+    python collect_data.py --seed 10 --noise 0.25      # with steering noise (see SteerNoise)
 """
 import argparse
 import csv
@@ -121,6 +122,41 @@ def current_command(agent):
     return int(opt.value)
 
 
+class SteerNoise(object):
+    """DART / CIL-style noise injection (Laskey et al. 2017; Codevilla et al. 2018).
+
+    Now and then a triangular steering offset (0.5-1.5 s, peak 0.10-0.30) is added to the
+    control that is *applied* to the car. The saved label is still the expert's own control,
+    so the data shows the expert steering back to the lane center: the recovery behavior that
+    plain behavior cloning never sees. `rate` is the target fraction of ticks with noise on.
+    """
+
+    def __init__(self, rate, rng, min_ticks=10, max_ticks=30, min_amp=0.10, max_amp=0.30):
+        self.rate, self.rng = rate, rng
+        self.min_ticks, self.max_ticks = min_ticks, max_ticks
+        self.min_amp, self.max_amp = min_amp, max_amp
+        mean_ticks = 0.5 * (min_ticks + max_ticks)
+        self.p_start = rate / (mean_ticks * (1.0 - rate)) if 0 < rate < 1 else 0.0
+        self.t, self.length, self.peak = 0, 0, 0.0
+
+    def __call__(self, speed):
+        """Offset to add to the expert's steer at this tick."""
+        if self.length == 0:
+            # only start a new event while driving, never while stopped at a light
+            if speed > 2.0 and self.rng.random() < self.p_start:
+                self.length = self.rng.randint(self.min_ticks, self.max_ticks)
+                self.peak = self.rng.uniform(self.min_amp, self.max_amp) * self.rng.choice((-1, 1))
+                self.t = 0
+            else:
+                return 0.0
+        half = self.length / 2.0
+        offset = self.peak * (1.0 - abs(self.t - half) / half)
+        self.t += 1
+        if self.t >= self.length:
+            self.length = 0
+        return offset
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="localhost")
@@ -133,6 +169,14 @@ def main():
     p.add_argument("--warmup", type=int, default=40, help="ticks to skip at the start")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="dataset")
+    p.add_argument("--noise", type=float, default=0.0,
+                   help="fraction of ticks with steering noise injected, e.g. 0.2 (0 = clean expert)")
+    p.add_argument("--noise_amp", type=float, nargs=2, default=[0.04, 0.10],
+                   help="min/max peak steer offset. 0.10-0.30 made the 0.9.10 expert oscillate and crash")
+    p.add_argument("--noise_ticks", type=int, nargs=2, default=[6, 16],
+                   help="min/max event length in 20 Hz ticks")
+    p.add_argument("--stop_on_collision", action="store_true",
+                   help="end the episode at the first collision (frames after it are never used)")
     a = p.parse_args()
     random.seed(a.seed)
     np.random.seed(a.seed)
@@ -157,6 +201,10 @@ def main():
 
     actors, sensors = [], []
     ep_name = f"{a.town.lower()}_{a.weather.lower()}_v{a.vehicles}_seed{a.seed}"
+    if a.noise > 0:
+        ep_name += "_noise"
+    noiser = SteerNoise(a.noise, random.Random(a.seed + 12345), min_ticks=a.noise_ticks[0],
+                        max_ticks=a.noise_ticks[1], min_amp=a.noise_amp[0], max_amp=a.noise_amp[1])
     ep_dir = os.path.join(a.out, ep_name)
     for d in ("rgb", "seg", "depth"):
         os.makedirs(os.path.join(ep_dir, d), exist_ok=True)
@@ -217,13 +265,20 @@ def main():
                 set_destination(agent, ego, random.choice(spawns[1:]).location)
                 ego.apply_control(carla.VehicleControl(brake=1.0))
                 continue
-            ego.apply_control(control)
+            vel = ego.get_velocity()
+            speed = math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+            offset = noiser(speed) if t >= a.warmup else 0.0
+            if offset != 0.0:
+                applied = carla.VehicleControl(
+                    throttle=control.throttle, brake=control.brake, hand_brake=control.hand_brake,
+                    steer=float(np.clip(control.steer + offset, -1.0, 1.0)))
+                ego.apply_control(applied)
+            else:
+                ego.apply_control(control)
 
             if t < a.warmup or t % a.save_every != 0:
                 continue
 
-            vel = ego.get_velocity()
-            speed = math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
             tf = ego.get_transform()
 
             rgb = np.ascontiguousarray(to_bgra(imgs["rgb"])[:, :, 2::-1])  # BGRA -> RGB
@@ -240,11 +295,18 @@ def main():
                 "brake": round(float(control.brake), 5),
                 "x": round(tf.location.x, 3), "y": round(tf.location.y, 3), "yaw": round(tf.rotation.yaw, 3),
                 "collision": int(len(collisions) > 0),
+                "noise": round(float(offset), 4),  # steer offset applied to the car (label is clean)
             })
             idx += 1
             if idx % 100 == 0:
                 print(f"saved {idx} frames")
+            if a.stop_on_collision and collisions:
+                print(f"collision at saved frame {idx - 1}; ending episode")
+                break
 
+        if not rows:
+            print(f"no frames saved for {ep_dir} (collision during warmup?); skipping")
+            return
         with open(os.path.join(ep_dir, "measurements.csv"), "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
@@ -256,6 +318,8 @@ def main():
             "fps_saved": FPS_SIM / a.save_every, "num_frames": idx,
             "camera": {"x": CAM_X, "y": 0.0, "z": CAM_Z, "pitch": 0.0, "fov": FOV, "width": W, "height": H},
             "num_collisions": len(collisions),
+            "noise_rate": a.noise,
+            "noisy_frames": int(sum(1 for r in rows if r["noise"] != 0.0)),
         }
         with open(os.path.join(ep_dir, "meta.json"), "w") as f:
             json.dump(meta, f, indent=2)

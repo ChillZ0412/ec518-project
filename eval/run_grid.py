@@ -1,0 +1,119 @@
+"""Run the closed-loop evaluation grid: every variant x every condition (eval/routes/*.xml).
+
+Run on the laptop in the "carla" env, with CarlaUE4.exe running (window A) and the policy
+server running in the "vfm" env (window C: python eval/policy_server.py). Then, window B:
+
+    python eval/run_grid.py --ckpt-dir D:\\518\\checkpoints\\v2 --bench D:\\518\\hw\\performance_benchmark
+
+Results: results/grid/<variant>/<condition>.json (leaderboard checkpoint, one record per
+route) and results/grid/agent_log.jsonl. Safe to stop and rerun: finished runs are skipped
+and unfinished ones resume. Summarize with:  python eval/summarize.py results/grid
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from make_routes import CONDITIONS  # noqa: E402
+
+VARIANTS = ("rgb", "gt_explicit", "vfm_explicit", "vfm_implicit", "hybrid")
+TRAFFIC_PATCH = "amount = int(os.environ.get('PROJECT_TRAFFIC', amount))  # ec518 project patch"
+
+
+def patch_traffic(bench):
+    """The course leaderboard spawns a fixed number of background cars per town. Let the
+    PROJECT_TRAFFIC env var override it (backup saved as route_scenario.py.orig)."""
+    path = os.path.join(bench, "leaderboard", "leaderboard", "scenarios", "route_scenario.py")
+    src = open(path).read()
+    if TRAFFIC_PATCH in src:
+        return
+    anchor = "amount = town_amount[config.town] if config.town in town_amount else 0"
+    if anchor not in src:
+        sys.exit("could not find the traffic line in %s; patch it by hand" % path)
+    line = next(l for l in src.splitlines() if anchor in l)
+    indent = line[:len(line) - len(line.lstrip())]
+    with open(path + ".orig", "w") as f:
+        f.write(src)
+    with open(path, "w") as f:
+        f.write(src.replace(line, line + "\n" + indent + TRAFFIC_PATCH))
+    print("patched", path, "(backup: route_scenario.py.orig)")
+
+
+def finished(checkpoint, n_routes):
+    try:
+        data = json.load(open(checkpoint))["_checkpoint"]
+    except (OSError, ValueError, KeyError):
+        return False
+    records = data.get("records", [])
+    return len(records) >= n_routes
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--ckpt-dir", required=True, help="folder with <variant>_seed<k>.pt files")
+    p.add_argument("--seed", type=int, default=0, help="which training seed's checkpoints")
+    p.add_argument("--bench", default=r"D:\518\hw\performance_benchmark")
+    p.add_argument("--variants", nargs="+", default=list(VARIANTS))
+    p.add_argument("--conditions", nargs="+", default=list(CONDITIONS))
+    p.add_argument("--out", default=os.path.join(ROOT, "results", "grid"))
+    p.add_argument("--port", type=int, default=2000, help="CARLA port")
+    p.add_argument("--tm-port", type=int, default=8000)
+    p.add_argument("--server", default="127.0.0.1:5555", help="policy server address")
+    p.add_argument("--n-routes", type=int, default=4, help="routes per condition file")
+    p.add_argument("--tag", default="", help="suffix for result files, e.g. _test")
+    a = p.parse_args()
+
+    patch_traffic(a.bench)
+    lb = os.path.join(a.bench, "leaderboard")
+    env = dict(os.environ)
+    extra = [lb, os.path.join(lb, "leaderboard"), os.path.join(a.bench, "scenario_runner"), ROOT]
+    env["PYTHONPATH"] = os.pathsep.join(extra + [env.get("PYTHONPATH", "")])
+    env["PROJECT_ROOT"] = ROOT
+    env["PROJECT_POLICY_SERVER"] = a.server
+    env["PROJECT_LOG"] = os.path.join(a.out, "agent_log.jsonl")
+    env.pop("PROJECT_WEATHER", None)  # weather comes from the route file
+
+    # condition-major order: every variant gets the in-distribution runs first
+    jobs = [(c, v) for c in a.conditions for v in a.variants]
+    started = time.time()
+    for k, (cond, variant) in enumerate(jobs, 1):
+        name = "%s_seed%d" % (variant, a.seed)
+        ckpt = os.path.join(a.ckpt_dir, name + ".pt")
+        if not os.path.exists(ckpt):  # also accept <ckpt-dir>/<name>/<name>.pt (train.py layout)
+            ckpt = os.path.join(a.ckpt_dir, name, name + ".pt")
+        if not os.path.exists(ckpt):
+            print("[%d/%d] skip %s / %s: no %s" % (k, len(jobs), variant, cond, ckpt))
+            continue
+        out_dir = os.path.join(a.out, variant)
+        os.makedirs(out_dir, exist_ok=True)
+        checkpoint = os.path.join(out_dir, cond + a.tag + ".json")
+        if finished(checkpoint, a.n_routes):
+            print("[%d/%d] done already: %s / %s" % (k, len(jobs), variant, cond))
+            continue
+        town, weather, traffic = CONDITIONS[cond]
+        env["PROJECT_TRAFFIC"] = str(traffic)
+        env["PROJECT_CONDITION"] = cond
+        cmd = [sys.executable, os.path.join(lb, "leaderboard", "leaderboard_evaluator.py"),
+               "--routes", os.path.join(HERE, "routes", cond + ".xml"),
+               "--scenarios", os.path.join(HERE, "routes", "no_scenarios.json"),
+               "--agent", os.path.join(HERE, "project_agent.py"),
+               "--agent-config", os.path.abspath(ckpt),
+               "--checkpoint", checkpoint,
+               "--track", "SENSORS", "--repetitions", "1", "--resume", "True",
+               "--port", str(a.port), "--trafficManagerPort", str(a.tm_port), "--timeout", "300"]
+        print("[%d/%d] %s / %s (%s, %s, %d cars)  elapsed %.0f min"
+              % (k, len(jobs), variant, cond, town, weather, traffic, (time.time() - started) / 60),
+              flush=True)
+        t0 = time.time()
+        code = subprocess.call(cmd, cwd=a.bench, env=env)
+        print("    exit %d after %.1f min" % (code, (time.time() - t0) / 60), flush=True)
+    print("grid finished in %.0f min. Next: python eval/summarize.py %s" % ((time.time() - started) / 60, a.out))
+
+
+if __name__ == "__main__":
+    main()
