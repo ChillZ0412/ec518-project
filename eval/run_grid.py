@@ -74,6 +74,8 @@ def main():
     if sys.version_info[:2] != (3, 7):
         sys.exit("run this in the 'carla' env (Python 3.7): conda activate carla")
 
+    a.out = os.path.abspath(a.out)  # the leaderboard runs with cwd=bench, so relative paths break
+    a.ckpt_dir = os.path.abspath(a.ckpt_dir)
     patch_traffic(a.bench)
     lb = os.path.join(a.bench, "leaderboard")
     env = dict(os.environ)

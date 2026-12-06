@@ -77,20 +77,30 @@ class ProjectAgent(autonomous_agent.AutonomousAgent):
         return s
 
     # -- navigation command from the route the leaderboard gives us --------------
+    # The command must be timed like in training. There it is the road option of the expert's
+    # local-planner target, a few meters ahead: LEFT/RIGHT appear only for the ~15-25 m of the
+    # junction itself. The leaderboard's _global_plan_world_coord is downsampled (every 50 m and
+    # where the option changes), so "option of the next sparse point" announced a turn up to
+    # 50 m early and policies turned into buildings before the junction. We keep the dense
+    # (1 m) route instead and read the option COMMAND_LOOKAHEAD meters ahead.
+    COMMAND_LOOKAHEAD = int(os.environ.get("PROJECT_CMD_LOOKAHEAD", "5"))
+
+    def set_global_plan(self, global_plan_gps, global_plan_world_coord, wp=None):
+        super(ProjectAgent, self).set_global_plan(global_plan_gps, global_plan_world_coord, wp)
+        self._dense = list(global_plan_world_coord)
+        self._dense_i = 0
+
     def _command(self):
-        if self._route is None:
-            self._route = list(self._global_plan_world_coord)
-        if not self._route:
+        dense = getattr(self, "_dense", None)
+        if not dense:
             return 4
         loc = CarlaDataProvider.get_hero_actor().get_location()
-        window = self._route[:10]
+        window = dense[self._dense_i:self._dense_i + 50]
         dists = [tf.location.distance(loc) for tf, _ in window]
-        i = int(np.argmin(dists))
-        self._route = self._route[i:]
-        if dists[i] < 3.0 and len(self._route) > 1:
-            self._route.pop(0)  # reached it, look at the next one
-        opt = self._route[0][1]
-        return int(opt.value) if opt.value >= 1 else 4
+        self._dense_i += int(np.argmin(dists))
+        j = min(self._dense_i + self.COMMAND_LOOKAHEAD, len(dense) - 1)
+        value = int(dense[j][1].value)
+        return value if value in (1, 2, 3) else 4
 
     def run_step(self, input_data, timestamp):
         t0 = time.perf_counter()
