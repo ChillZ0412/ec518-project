@@ -13,6 +13,7 @@ import argparse
 import glob
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -43,6 +44,26 @@ def patch_traffic(bench):
     with open(path, "w") as f:
         f.write(src.replace(line, line + "\n" + indent + TRAFFIC_PATCH))
     print("patched", path, "(backup: route_scenario.py.orig)")
+
+
+def carla_alive(port, host="127.0.0.1"):
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def drop_crashed(checkpoint):
+    """A route that ended in 'Simulation crashed' (CARLA died) is not a result. The leaderboard's
+    resume would keep it, so move such a file aside and rerun that cell from scratch."""
+    try:
+        records = json.load(open(checkpoint))["_checkpoint"].get("records", [])
+    except (OSError, ValueError, KeyError):
+        return
+    if any("crash" in r.get("status", "").lower() for r in records):
+        os.replace(checkpoint, checkpoint + ".crashed")
+        print("    %s had crashed routes: moved aside, rerunning this cell" % checkpoint)
 
 
 def finished(checkpoint, n_routes):
@@ -109,6 +130,7 @@ def main():
         out_dir = os.path.join(a.out, variant)
         os.makedirs(out_dir, exist_ok=True)
         checkpoint = os.path.join(out_dir, cond + a.tag + ".json")
+        drop_crashed(checkpoint)
         if finished(checkpoint, a.n_routes):
             print("[%d/%d] done already: %s / %s" % (k, len(jobs), variant, cond))
             continue
@@ -129,6 +151,9 @@ def main():
         t0 = time.time()
         code = subprocess.call(cmd, cwd=a.bench, env=env)
         print("    exit %d after %.1f min" % (code, (time.time() - t0) / 60), flush=True)
+        if not carla_alive(a.port):
+            sys.exit("CARLA is not answering on port %d (crashed?). Restart CarlaUE4.exe and run the "
+                     "same command again: finished routes are kept and it resumes here." % a.port)
     print("grid finished in %.0f min. Next: python eval/summarize.py %s" % ((time.time() - started) / 60, a.out))
 
 
